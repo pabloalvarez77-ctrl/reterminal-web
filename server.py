@@ -903,7 +903,7 @@ def update_calendar_data_sync():
             CALENDAR_CACHE["events"] = events_window
             CALENDAR_CACHE["today_all_events"] = timeline_events
             CALENDAR_CACHE["debug"] = {
-                "server_build_version": "2026-11-06-v3.5-wmo-codes-exhaustivo",
+                "server_build_version": "2026-11-16-v3.6-google-weather-10d-pagesize",
                 "now_ba": now_ba.strftime("%Y-%m-%d %H:%M:%S"),
                 "http_headers": http_headers,
                 "total_vevents_found": len(raw_events),
@@ -957,12 +957,23 @@ def fetch_google_weather_daily():
     if not GOOGLE_MAPS_API_KEY:
         return None
     try:
-        url = f"https://weather.googleapis.com/v1/forecast/days:lookup?key={GOOGLE_MAPS_API_KEY}&location.latitude={AEROPARQUE_LAT}&location.longitude={AEROPARQUE_LON}&days=10&unitsSystem=METRIC"
+        url = f"https://weather.googleapis.com/v1/forecast/days:lookup?key={GOOGLE_MAPS_API_KEY}&location.latitude={AEROPARQUE_LAT}&location.longitude={AEROPARQUE_LON}&days=10&pageSize=10&unitsSystem=METRIC"
         req = urllib.request.Request(url, headers={'User-Agent': 'reTerminal-Dashboard/2.0'})
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode('utf-8', errors='ignore'))
         
-        forecast_days = data.get("forecastDays", [])
+        forecast_days = list(data.get("forecastDays", []))
+        next_token = data.get("nextPageToken")
+        if next_token and len(forecast_days) < 7:
+            try:
+                url_p2 = f"{url}&pageToken={next_token}"
+                req_p2 = urllib.request.Request(url_p2, headers={'User-Agent': 'reTerminal-Dashboard/2.0'})
+                with urllib.request.urlopen(req_p2, timeout=8) as resp_p2:
+                    data_p2 = json.loads(resp_p2.read().decode('utf-8', errors='ignore'))
+                    forecast_days.extend(data_p2.get("forecastDays", []))
+            except Exception as pe:
+                print(f"[BG WORKER] Google Weather page 2 aviso: {pe}")
+
         if not forecast_days:
             return None
         
@@ -1931,7 +1942,7 @@ class RequestHandler(http.server.SimpleHTTPRequestHandler):
                 google_weather_test = {}
                 if GOOGLE_MAPS_API_KEY:
                     try:
-                        url_gw = f"https://weather.googleapis.com/v1/forecast/days:lookup?key={GOOGLE_MAPS_API_KEY}&location.latitude={AEROPARQUE_LAT}&location.longitude={AEROPARQUE_LON}&days=3&unitsSystem=METRIC"
+                        url_gw = f"https://weather.googleapis.com/v1/forecast/days:lookup?key={GOOGLE_MAPS_API_KEY}&location.latitude={AEROPARQUE_LAT}&location.longitude={AEROPARQUE_LON}&days=10&pageSize=10&unitsSystem=METRIC"
                         req_gw = urllib.request.Request(url_gw, headers={'User-Agent': 'reTerminal/2.0'})
                         with urllib.request.urlopen(req_gw, timeout=6) as r_gw:
                             google_weather_test = {
