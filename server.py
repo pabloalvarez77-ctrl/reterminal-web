@@ -903,7 +903,7 @@ def update_calendar_data_sync():
             CALENDAR_CACHE["events"] = events_window
             CALENDAR_CACHE["today_all_events"] = timeline_events
             CALENDAR_CACHE["debug"] = {
-                "server_build_version": "2026-11-16-v3.6-google-weather-10d-pagesize",
+                "server_build_version": "2026-12-21-v3.7-smn-argentina-metno",
                 "now_ba": now_ba.strftime("%Y-%m-%d %H:%M:%S"),
                 "http_headers": http_headers,
                 "total_vevents_found": len(raw_events),
@@ -938,6 +938,185 @@ def parse_weather_desc_and_code(desc_raw, is_day=True):
     if "mist" in d or "fog" in d or "niebla" in d or "neblina" in d:
         return 3, "Neblina"
     return 3, desc_raw.title()
+
+def smn_desc_to_wmo(desc):
+    """Mapea descripciones oficiales del SMN Argentina a codigos WMO estandar"""
+    d = str(desc or "").lower()
+    if "tormenta" in d: return 95
+    if "nieve" in d or "aguanieve" in d: return 71
+    if "chaparr" in d: return 80
+    if "lluvia" in d: return 61
+    if "llovizna" in d: return 51
+    if "niebla" in d or "neblina" in d or "humo" in d: return 45
+    if "despejado" in d: return 0
+    if "algo nublado" in d or "ligeramente nublado" in d: return 1
+    if "parcialmente nublado" in d: return 2
+    if "nublado" in d or "cubierto" in d: return 3
+    return 1
+
+def fetch_smn_argentina_forecast():
+    """Consulta el pronostico oficial de 7 dias del SMN Argentina para CABA (ID 4864)"""
+    try:
+        url = "https://ws1.smn.gob.ar/v1/forecast/location/4864"
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'reTerminal-Dashboard/3.7',
+            'Accept': 'application/json'
+        })
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode('utf-8', errors='ignore'))
+
+        forecast_list = data.get("forecast", [])
+        if not forecast_list:
+            return None
+
+        daily_time = []
+        daily_min = []
+        daily_max = []
+        daily_code = []
+
+        for d in forecast_list:
+            date_str = d.get("date")
+            tmin = d.get("temp_min")
+            tmax = d.get("temp_max")
+            if not date_str or tmin is None or tmax is None:
+                continue
+
+            desc = ""
+            for slot in ("afternoon", "morning", "night", "early_morning"):
+                slot_obj = d.get(slot)
+                if isinstance(slot_obj, dict) and isinstance(slot_obj.get("weather"), dict):
+                    desc = slot_obj["weather"].get("description", "")
+                    if desc:
+                        break
+
+            daily_time.append(date_str)
+            daily_min.append(float(tmin))
+            daily_max.append(float(tmax))
+            daily_code.append(smn_desc_to_wmo(desc))
+
+        if len(daily_time) >= 2:
+            return {
+                "time": daily_time,
+                "temperature_2m_min": daily_min,
+                "temperature_2m_max": daily_max,
+                "weather_code": daily_code
+            }
+        return None
+    except Exception as e:
+        print(f"[BG WORKER] SMN Argentina forecast aviso: {e}")
+        return None
+
+def fetch_smn_argentina_current(is_day_now):
+    """Consulta el estado actual oficial del SMN Argentina para CABA (ID 4864)"""
+    try:
+        url = "https://ws1.smn.gob.ar/v1/weather/location/4864"
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'reTerminal-Dashboard/3.7',
+            'Accept': 'application/json'
+        })
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode('utf-8', errors='ignore'))
+
+        temp = data.get("temperature")
+        if temp is None:
+            return None
+        desc = (data.get("weather") or {}).get("description") or "Despejado"
+        wmo = smn_desc_to_wmo(desc)
+        return {
+            "temperature_2m": float(temp),
+            "weather_code": wmo,
+            "is_day": is_day_now,
+            "desc_text": desc
+        }
+    except Exception as e:
+        print(f"[BG WORKER] SMN Argentina current aviso: {e}")
+        return None
+
+def metno_symbol_to_wmo(sym):
+    """Mapea symbol_code de MET Norway (api.met.no) a codigos WMO estandar"""
+    s = str(sym or "").lower()
+    if "thunder" in s: return 95
+    if "snow" in s or "sleet" in s: return 71
+    if "rainshowers" in s: return 80
+    if "rain" in s: return 61
+    if "fog" in s: return 45
+    if "clearsky" in s: return 0
+    if "fair" in s: return 1
+    if "partlycloudy" in s: return 2
+    if "cloudy" in s: return 3
+    return 1
+
+def fetch_met_norway_daily():
+    """Respaldo gratuito de 10 dias via MET Norway (api.met.no / modelo ECMWF, sin API key)"""
+    try:
+        url = f"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={AEROPARQUE_LAT}&lon={AEROPARQUE_LON}"
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'reTerminal-Dashboard/3.7 github.com/pabloalvarez77-ctrl/reterminal-web',
+            'Accept': 'application/json'
+        })
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode('utf-8', errors='ignore'))
+
+        ts_list = data.get("properties", {}).get("timeseries", [])
+        if not ts_list:
+            return None
+
+        tz_ba = timezone(timedelta(hours=-3))
+        by_day = {}
+        for item in ts_list:
+            t_str = item.get("time", "")
+            if not t_str:
+                continue
+            dt_utc = datetime.strptime(t_str[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+            dt_ba = dt_utc.astimezone(tz_ba)
+            ymd = dt_ba.strftime("%Y-%m-%d")
+            hour = dt_ba.hour
+
+            d_obj = item.get("data", {})
+            inst = d_obj.get("instant", {}).get("details", {})
+            temp = inst.get("air_temperature")
+            if temp is None:
+                continue
+
+            sym = None
+            for k in ("next_6_hours", "next_1_hours", "next_12_hours"):
+                s_obj = d_obj.get(k, {}).get("summary", {})
+                if s_obj.get("symbol_code"):
+                    sym = s_obj["symbol_code"]
+                    break
+
+            entry = by_day.setdefault(ymd, {"temps": [], "best_sym": None, "best_dist": 99})
+            entry["temps"].append(float(temp))
+            if sym:
+                dist = abs(hour - 14)
+                if dist < entry["best_dist"]:
+                    entry["best_dist"] = dist
+                    entry["best_sym"] = sym
+
+        daily_time = []
+        daily_min = []
+        daily_max = []
+        daily_code = []
+        for ymd in sorted(by_day.keys()):
+            e = by_day[ymd]
+            if not e["temps"]:
+                continue
+            daily_time.append(ymd)
+            daily_min.append(min(e["temps"]))
+            daily_max.append(max(e["temps"]))
+            daily_code.append(metno_symbol_to_wmo(e["best_sym"]))
+
+        if len(daily_time) >= 2:
+            return {
+                "time": daily_time,
+                "temperature_2m_min": daily_min,
+                "temperature_2m_max": daily_max,
+                "weather_code": daily_code
+            }
+        return None
+    except Exception as e:
+        print(f"[BG WORKER] MET Norway aviso: {e}")
+        return None
 
 def google_weather_type_to_wmo(g_type):
     """Mapea tipos de condicion de Google Weather API a codigos WMO compatibles"""
@@ -1065,7 +1244,7 @@ def fetch_wttr_weather_backup():
         return None
 
 def update_weather_data_sync():
-    """Consulta la estacion oficial de Aeroparque (SABE) con arquitectura multicapa (Google Weather 10D -> Open-Meteo -> wttr.in + METAR oficial)"""
+    """Consulta el clima de Buenos Aires con arquitectura multicapa: SMN Argentina (7D) -> MET Norway (10D) -> Google Weather -> Open-Meteo -> wttr.in + METAR SABE"""
     weather_result = None
     daily_forecast = None
     tz_ba = timezone(timedelta(hours=-3))
@@ -1074,25 +1253,64 @@ def update_weather_data_sync():
     is_day_now = 1 if (7 <= hour_now < 19) else 0
     debug_w = {
         "timestamp": now_ba.strftime("%Y-%m-%d %H:%M:%S"),
-        "station": "Aeroparque Jorge Newbery (SABE)",
+        "station": "SMN CABA (4864) / Aeroparque (SABE)",
         "source_used": None,
+        "smn_status": None,
+        "met_norway_status": None,
         "google_weather_status": None,
         "open_meteo_status": None,
         "wttr_status": None,
         "aviation_weather_status": None
     }
 
-    # 1. PRONOSTICO DIARIO EXTENDIDO: Intentar Google Weather API (10 dias continuos)
-    google_daily = fetch_google_weather_daily()
-    if google_daily and len(google_daily.get("time", [])) >= 2:
-        daily_forecast = google_daily
-        debug_w["google_weather_status"] = f"OK ({len(google_daily['time'])} dias)"
-        debug_w["source_used"] = "Google Weather API (10D)"
-        print(f"[BG WORKER] Pronostico extendido obtenido de Google Weather API ({len(google_daily['time'])} dias)")
+    # 1. FUENTE PRINCIPAL GRATUITA: SMN Argentina (7 dias oficiales CABA)
+    smn_daily = fetch_smn_argentina_forecast()
+    if smn_daily and len(smn_daily.get("time", [])) >= 2:
+        daily_forecast = smn_daily
+        debug_w["smn_status"] = f"OK ({len(smn_daily['time'])} dias)"
+        debug_w["source_used"] = "SMN Argentina (7D)"
+        print(f"[BG WORKER] Pronostico oficial obtenido de SMN Argentina ({len(smn_daily['time'])} dias)")
     else:
-        debug_w["google_weather_status"] = "No disponible / desactivado"
+        debug_w["smn_status"] = "No disponible"
 
-    # 2. Respaldo para pronostico: Open-Meteo Aeroparque (SABE)
+    # 2. RESPALDO / EXTENSION GRATUITA (10 dias): MET Norway (api.met.no)
+    # Se consulta si fallo SMN o si faltan dias futuros (ej. los domingos para cubrir el domingo siguiente +7d)
+    if not daily_forecast or len(daily_forecast.get("time", [])) < 8:
+        metno_daily = fetch_met_norway_daily()
+        if metno_daily and len(metno_daily.get("time", [])) >= 2:
+            debug_w["met_norway_status"] = f"OK ({len(metno_daily['time'])} dias)"
+            if not daily_forecast:
+                daily_forecast = metno_daily
+                debug_w["source_used"] = "MET Norway (10D)"
+                print(f"[BG WORKER] Pronostico obtenido de MET Norway ({len(metno_daily['time'])} dias)")
+            else:
+                # Completar unicamente los dias futuros que SMN no incluye
+                existing_dates = set(daily_forecast["time"])
+                added = 0
+                for i, dt_str in enumerate(metno_daily["time"]):
+                    if dt_str not in existing_dates:
+                        daily_forecast["time"].append(dt_str)
+                        daily_forecast["temperature_2m_min"].append(metno_daily["temperature_2m_min"][i])
+                        daily_forecast["temperature_2m_max"].append(metno_daily["temperature_2m_max"][i])
+                        daily_forecast["weather_code"].append(metno_daily["weather_code"][i])
+                        added += 1
+                if added > 0:
+                    debug_w["source_used"] = f"SMN Argentina (7D) + MET Norway (+{added}d)"
+        else:
+            debug_w["met_norway_status"] = "No disponible"
+
+    # 3. Respaldo adicional: Google Weather API (10 dias, si tiene billing activo)
+    if not daily_forecast or len(daily_forecast.get("time", [])) < 7:
+        google_daily = fetch_google_weather_daily()
+        if google_daily and len(google_daily.get("time", [])) >= 2:
+            daily_forecast = google_daily
+            debug_w["google_weather_status"] = f"OK ({len(google_daily['time'])} dias)"
+            debug_w["source_used"] = "Google Weather API (10D)"
+            print(f"[BG WORKER] Pronostico extendido obtenido de Google Weather API ({len(google_daily['time'])} dias)")
+        else:
+            debug_w["google_weather_status"] = "No disponible / desactivado"
+
+    # 4. Respaldo para pronostico: Open-Meteo Aeroparque (SABE)
     if not daily_forecast or len(daily_forecast.get("time", [])) < 7:
         try:
             url = f'https://api.open-meteo.com/v1/forecast?latitude={AEROPARQUE_LAT}&longitude={AEROPARQUE_LON}&current=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=America%2FArgentina%2FBuenos_Aires&forecast_days=10'
@@ -1122,7 +1340,7 @@ def update_weather_data_sync():
         except Exception as e:
             debug_w["open_meteo_status"] = f"Error: {e}"
 
-    # 3. Respaldo adicional: wttr.in (si todavia no hay pronostico diario)
+    # 5. Respaldo adicional: wttr.in (si todavia no hay pronostico diario)
     if not daily_forecast or len(daily_forecast.get("time", [])) < 2:
         wttr_res = fetch_wttr_weather_backup()
         if wttr_res:
@@ -1134,41 +1352,54 @@ def update_weather_data_sync():
         else:
             debug_w["wttr_status"] = "Error"
 
-    # 4. CONDICION EN TIEMPO REAL: METAR oficial SABE (aviacion comercial)
-    try:
-        url_aw = 'https://aviationweather.gov/api/data/metar?ids=SABE&format=json'
-        req_aw = urllib.request.Request(url_aw, headers={'User-Agent': 'reTerminal-Dashboard/2.0'})
-        with urllib.request.urlopen(req_aw, timeout=8) as resp:
-            raw_aw = resp.read().decode('utf-8', errors='ignore')
-            data_aw = json.loads(raw_aw)
-            if isinstance(data_aw, list) and len(data_aw) > 0:
-                metar_item = data_aw[0]
-                temp_c = float(metar_item.get("temp", 15.0))
-                cover = str(metar_item.get("cover", "CLR")).upper()
-                code_mapped = 0 if cover in ("SKC", "CLR", "CAVOK") else (1 if cover == "FEW" else (2 if cover == "SCT" else 3))
-                desc_text = "Despejado" if code_mapped in (0, 1) else ("Parcialmente nublado" if code_mapped == 2 else "Nublado")
-                debug_w["aviation_weather_status"] = "OK"
-                
-                # METAR es la observacion mas fidedigna en pista de Aeroparque para el momento actual
-                weather_result = {
-                    "current": {
-                        "temperature_2m": temp_c,
-                        "weather_code": code_mapped,
-                        "is_day": is_day_now,
-                        "desc_text": desc_text
-                    },
-                    "daily": daily_forecast or {
-                        "temperature_2m_min": [round(temp_c - 4)],
-                        "temperature_2m_max": [round(temp_c + 5)],
-                        "weather_code": [code_mapped],
-                        "time": [now_ba.strftime("%Y-%m-%d")]
+    # 6. CONDICION EN TIEMPO REAL: SMN Argentina (oficial CABA) -> METAR oficial SABE
+    smn_cur = fetch_smn_argentina_current(is_day_now)
+    if smn_cur:
+        weather_result = {
+            "current": smn_cur,
+            "daily": daily_forecast or {
+                "temperature_2m_min": [round(smn_cur["temperature_2m"] - 4)],
+                "temperature_2m_max": [round(smn_cur["temperature_2m"] + 5)],
+                "weather_code": [smn_cur["weather_code"]],
+                "time": [now_ba.strftime("%Y-%m-%d")]
+            }
+        }
+        debug_w["source_used"] = (debug_w.get("source_used") or "SMN") + " + SMN Actual"
+        print(f"[BG WORKER] Clima actual en vivo desde SMN CABA: {smn_cur['temperature_2m']}C ({smn_cur['desc_text']})")
+    else:
+        try:
+            url_aw = 'https://aviationweather.gov/api/data/metar?ids=SABE&format=json'
+            req_aw = urllib.request.Request(url_aw, headers={'User-Agent': 'reTerminal-Dashboard/2.0'})
+            with urllib.request.urlopen(req_aw, timeout=8) as resp:
+                raw_aw = resp.read().decode('utf-8', errors='ignore')
+                data_aw = json.loads(raw_aw)
+                if isinstance(data_aw, list) and len(data_aw) > 0:
+                    metar_item = data_aw[0]
+                    temp_c = float(metar_item.get("temp", 15.0))
+                    cover = str(metar_item.get("cover", "CLR")).upper()
+                    code_mapped = 0 if cover in ("SKC", "CLR", "CAVOK") else (1 if cover == "FEW" else (2 if cover == "SCT" else 3))
+                    desc_text = "Despejado" if code_mapped in (0, 1) else ("Parcialmente nublado" if code_mapped == 2 else "Nublado")
+                    debug_w["aviation_weather_status"] = "OK"
+
+                    weather_result = {
+                        "current": {
+                            "temperature_2m": temp_c,
+                            "weather_code": code_mapped,
+                            "is_day": is_day_now,
+                            "desc_text": desc_text
+                        },
+                        "daily": daily_forecast or {
+                            "temperature_2m_min": [round(temp_c - 4)],
+                            "temperature_2m_max": [round(temp_c + 5)],
+                            "weather_code": [code_mapped],
+                            "time": [now_ba.strftime("%Y-%m-%d")]
+                        }
                     }
-                }
-                debug_w["source_used"] = (debug_w.get("source_used") or "METAR SABE") + " + METAR Actual"
-                print(f"[BG WORKER] Clima actual en vivo desde METAR SABE: {temp_c}C")
-    except Exception as e_aw:
-        debug_w["aviation_weather_status"] = f"Error: {e_aw}"
-        print(f"[BG WORKER] AviationWeather aviso: {e_aw}.")
+                    debug_w["source_used"] = (debug_w.get("source_used") or "METAR SABE") + " + METAR Actual"
+                    print(f"[BG WORKER] Clima actual en vivo desde METAR SABE: {temp_c}C")
+        except Exception as e_aw:
+            debug_w["aviation_weather_status"] = f"Error: {e_aw}"
+            print(f"[BG WORKER] AviationWeather aviso: {e_aw}.")
 
     # Si METAR no estuvo disponible pero teniamos otro resultado, asegurar que tenga el daily_forecast
     if weather_result and daily_forecast:
@@ -1492,18 +1723,18 @@ def render_png_dashboard():
 
         draw.line([325, 16, 325, 66], fill="#000000", width=2)
 
-        draw.text((335, 20), "PRONÓSTICO FIN DE SEMANA", font=font_meta, fill="#0044CC")
+        draw.text((333, 20), "PRONÓSTICO FIN DE SEMANA", font=font_meta, fill="#0044CC")
         if sat_code is not None and sat_temp != "--°/--°":
-            draw_weather_icon(draw, sat_code, 345, 48, r=6, is_day=True)
-            draw.text((358, 42), f"SÁB: {sat_temp}", font=font_label, fill="#000000")
+            draw_weather_icon(draw, sat_code, 338, 48, r=6, is_day=True)
+            draw.text((350, 42), f"SÁB: {sat_temp}", font=font_label, fill="#000000")
         else:
-            draw.text((345, 42), f"SÁB: {sat_temp}", font=font_label, fill="#000000")
+            draw.text((338, 42), f"SÁB: {sat_temp}", font=font_label, fill="#000000")
 
         if sun_code is not None and sun_temp != "--°/--°":
-            draw_weather_icon(draw, sun_code, 440, 48, r=6, is_day=True)
-            draw.text((453, 42), f"DOM: {sun_temp}", font=font_label, fill="#000000")
+            draw_weather_icon(draw, sun_code, 432, 48, r=6, is_day=True)
+            draw.text((444, 42), f"DOM: {sun_temp}", font=font_label, fill="#000000")
         else:
-            draw.text((440, 42), f"DOM: {sun_temp}", font=font_label, fill="#000000")
+            draw.text((432, 42), f"DOM: {sun_temp}", font=font_label, fill="#000000")
 
         draw.line([525, 16, 525, 66], fill="#000000", width=2)
 
