@@ -722,7 +722,6 @@ def update_calendar_data_sync():
                     if is_cancelled:
                         cancelled_instances.add((uid, rec_ymd))
                         cancelled_instances.add((uid, f"{rec_ymd}_{rec_hm}"))
-                        cancelled_instances.add((uid, rec_hm))
                         debug_decisions.append({
                             'uid': uid, 'summary': summary, 'rec_id': rec_id_str,
                             'decision': 'CANCELLED_EXCEPTION', 'reason': cancel_reason
@@ -820,7 +819,7 @@ def update_calendar_data_sync():
                         continue
 
                     # 2. Comprobar si esta ocurrencia fue cancelada por un evento hijo RECURRENCE-ID
-                    if (uid, today_ymd) in cancelled_instances or (uid, f"{today_ymd}_{start_hm}") in cancelled_instances or (uid, start_hm) in cancelled_instances:
+                    if (uid, today_ymd) in cancelled_instances or (uid, f"{today_ymd}_{start_hm}") in cancelled_instances:
                         debug_decisions.append({
                             'uid': uid, 'summary': summary, 'time': start_hm,
                             'decision': 'EXCLUDED', 'reason': 'RECURRENCE_ID_CANCELLED'
@@ -903,7 +902,7 @@ def update_calendar_data_sync():
             CALENDAR_CACHE["events"] = events_window
             CALENDAR_CACHE["today_all_events"] = timeline_events
             CALENDAR_CACHE["debug"] = {
-                "server_build_version": "2026-12-21-v3.7-smn-argentina-metno",
+                "server_build_version": "2026-12-22-v3.8-fix-recurrence-cancel-date",
                 "now_ba": now_ba.strftime("%Y-%m-%d %H:%M:%S"),
                 "http_headers": http_headers,
                 "total_vevents_found": len(raw_events),
